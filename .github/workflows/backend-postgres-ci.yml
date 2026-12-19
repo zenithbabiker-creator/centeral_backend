@@ -1,0 +1,107 @@
+name: AgriTrack Central Backend PostgreSQL 15 CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  backend-verification:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_DB: agritrack_ci
+          POSTGRES_USER: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d agritrack_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: '.node-version'
+          cache: npm
+
+      - run: npm ci
+
+      - name: TypeScript Lint & Build
+        run: |
+          npm run lint
+          npm run build
+
+      - name: Run Tests on pg-mem
+        run: npm test
+
+      - name: Verify CLI Migrations & Idempotency on PostgreSQL 15
+        env:
+          DATABASE_URL: postgres://postgres@127.0.0.1:5432/agritrack_ci
+        run: |
+          npm run migrate
+          npm run migrate
+
+      - name: Verify Bootstrap Seed & Retention CLI on PostgreSQL 15
+        env:
+          DATABASE_URL: postgres://postgres@127.0.0.1:5432/agritrack_ci
+          ADMIN_BOOTSTRAP_EMAIL: ci-admin@agritrack.local
+          ADMIN_BOOTSTRAP_PASSWORD: CiBootstrapStrongPassword2026
+        run: |
+          npm run seed
+          npm run seed
+          npm run retention
+
+      - name: Verify Concurrent Retention Advisory Lock Exclusion on PostgreSQL 15
+        env:
+          DATABASE_URL: postgres://postgres@127.0.0.1:5432/agritrack_ci
+        run: |
+          node --input-type=module -e "
+          import assert from 'node:assert/strict';
+          import { execFileSync } from 'node:child_process';
+          import { Pool } from 'pg';
+          const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+          const holder = await pool.connect();
+          try {
+            const lock = await holder.query('SELECT pg_try_advisory_lock(8421001) AS acquired');
+            assert.equal(lock.rows[0].acquired, true);
+            const output = execFileSync('npm', ['run', 'retention'], { encoding: 'utf8', env: process.env });
+            assert.match(output, /concurrent_lock_held/);
+          } finally {
+            await holder.query('SELECT pg_advisory_unlock(8421001)');
+            holder.release();
+            await pool.end();
+          }
+          const normalOut = execFileSync('npm', ['run', 'retention'], { encoding: 'utf8', env: process.env });
+          assert.match(normalOut, /\"status\":\"completed\"/);
+          "
+
+      - name: Run Integration Suite on Clean PostgreSQL 15 Database
+        env:
+          TEST_DATABASE_URL: postgres://postgres@127.0.0.1:5432/agritrack_ci_test
+        run: |
+          node --input-type=module -e "
+          import { Pool } from 'pg';
+          const p = new Pool({ connectionString: 'postgres://postgres@127.0.0.1:5432/postgres' });
+          await p.query('CREATE DATABASE agritrack_ci_test');
+          await p.end();
+          "
+          npm test
+
+      - name: Verify Production-Only Clean Install & Build
+        env:
+          NODE_ENV: production
+        run: |
+          rm -rf node_modules dist
+          npm ci
+          npm run build
+          test -f dist/server.mjs
+          test -f dist/migrate.mjs
+          test -f dist/seed.mjs
+          test -f dist/retention.mjs

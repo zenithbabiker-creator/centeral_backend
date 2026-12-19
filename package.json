@@ -1,0 +1,60 @@
+{
+  "name": "react-example",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0 <23.0.0"
+  },
+  "scripts": {
+    "dev": "tsx server.ts",
+    "start": "node dist/server.mjs",
+    "build": "vite build && esbuild server.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/server.mjs && esbuild src/backend/db/migrate.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/migrate.mjs && esbuild src/backend/db/seed.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/seed.mjs && esbuild src/backend/jobs/retention.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/retention.mjs",
+    "preview": "vite preview",
+    "clean": "rm -rf dist server.js",
+    "lint": "tsc --noEmit",
+    "migrate": "node dist/migrate.mjs",
+    "migrate:dev": "tsx src/backend/db/migrate.ts",
+    "seed": "node dist/seed.mjs",
+    "seed:dev": "tsx src/backend/db/seed.ts",
+    "retention": "node dist/retention.mjs",
+    "retention:dev": "tsx src/backend/jobs/retention.ts",
+    "test": "node --import tsx --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "@google/genai": "^2.4.0",
+    "@tailwindcss/vite": "^4.3.3",
+    "@types/cookie-parser": "^1.4.10",
+    "@types/cors": "^2.8.19",
+    "@types/jsonwebtoken": "^9.0.10",
+    "@types/pg": "^8.23.1",
+    "@types/supertest": "^7.2.1",
+    "@vitejs/plugin-react": "^6.1.1",
+    "cookie-parser": "^1.4.7",
+    "cors": "^2.8.6",
+    "dotenv": "^17.2.3",
+    "esbuild": "^0.28.0",
+    "express": "^4.21.2",
+    "helmet": "^8.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "lucide-react": "^0.546.0",
+    "motion": "^12.23.24",
+    "pg": "^8.23.1",
+    "pg-mem": "^3.0.14",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1",
+    "supertest": "^7.3.2",
+    "vite": "^8.3.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "autoprefixer": "^10.4.21",
+    "tailwindcss": "^4.3.3",
+    "tsx": "^4.21.0",
+    "typescript": "^7.0.2",
+    "@types/express": "^4.17.21"
+  }
+}

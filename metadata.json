@@ -1,0 +1,6 @@
+{
+  "name": "AgriTrack Central Backend",
+  "description": "Authoritative Node.js, Express, TypeScript, and PostgreSQL 15 REST API backend serving the AgriTrack Employee Android App and Admin Dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
