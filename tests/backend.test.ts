@@ -23,6 +23,10 @@ import {
 } from '../src/backend/db/pool.ts';
 import { seedBootstrapAdmin } from '../src/backend/db/seed-runner.ts';
 import {
+  escapeCsvCell,
+  escapeCsvCoordinateCell,
+} from '../src/backend/routes/admin-records.routes.ts';
+import {
   syncInternalHooks,
   verifyBatchCoverageInvariant,
 } from '../src/backend/routes/sync.routes.ts';
@@ -3840,5 +3844,267 @@ describe('AgriTrack Central Backend Integration Suite', () => {
       code: 'PAYLOAD_TOO_LARGE',
     });
     assert.equal(await getEmpRecordCount(), 700);
+  });
+
+  it('preserves numeric GPS coordinates in CSV exports while keeping formula-injection protection on untrusted text', async () => {
+    // 1. Direct unit checks for validated GPS coordinates
+    assert.equal(escapeCsvCoordinateCell(15.5, -90, 90), '15.5');
+    assert.equal(escapeCsvCoordinateCell(-15.5, -90, 90), '-15.5');
+    assert.equal(escapeCsvCoordinateCell(32.5, -180, 180), '32.5');
+    assert.equal(escapeCsvCoordinateCell(-32.5, -180, 180), '-32.5');
+    assert.equal(escapeCsvCoordinateCell(0, -90, 90), '0');
+    assert.equal(escapeCsvCoordinateCell(-0, -90, 90), '0');
+    assert.equal(escapeCsvCoordinateCell(-0.000001, -90, 90), '-0.000001');
+    assert.equal(escapeCsvCoordinateCell(null, -90, 90), '');
+    assert.equal(escapeCsvCoordinateCell(undefined, -180, 180), '');
+    assert.equal(escapeCsvCoordinateCell(Number.NaN, -90, 90), '');
+    assert.equal(escapeCsvCoordinateCell(Number.POSITIVE_INFINITY, -90, 90), '');
+    assert.equal(escapeCsvCoordinateCell(Number.NEGATIVE_INFINITY, -180, 180), '');
+    assert.equal(escapeCsvCoordinateCell(90.0001, -90, 90), '');
+    assert.equal(escapeCsvCoordinateCell(-90.0001, -90, 90), '');
+    assert.equal(escapeCsvCoordinateCell(180.0001, -180, 180), '');
+    assert.equal(escapeCsvCoordinateCell(-180.0001, -180, 180), '');
+    // Numeric-looking untrusted strings must NEVER bypass formula-injection protection
+    assert.equal(
+      escapeCsvCoordinateCell('-15.5' as unknown as number, -90, 90),
+      "'-15.5"
+    );
+    assert.equal(
+      escapeCsvCoordinateCell('=SUM(1,2)' as unknown as number, -90, 90),
+      `"'=SUM(1,2)"`
+    );
+
+    // 2. Direct unit checks for untrusted text formula-injection & RFC 4180 quoting
+    assert.equal(escapeCsvCell('=SUM(1,2)'), `"'=SUM(1,2)"`);
+    assert.equal(escapeCsvCell('+123'), "'+123");
+    assert.equal(escapeCsvCell('-123'), "'-123");
+    assert.equal(escapeCsvCell('@example'), "'@example");
+    assert.equal(escapeCsvCell('\tcmd'), "'\tcmd");
+    assert.equal(escapeCsvCell('\rcmd'), `"'${'\r'}cmd"`);
+    assert.equal(escapeCsvCell('Hello, "World"'), '"Hello, ""World"""');
+    assert.equal(escapeCsvCell('أحمد محمد'), 'أحمد محمد');
+    assert.equal(escapeCsvCell(null), '');
+    assert.equal(escapeCsvCell(undefined), '');
+
+    // Minimal RFC 4180 CSV parser for end-to-end verification
+    const parseCsv = (csv: string): string[][] => {
+      const rows: string[][] = [];
+      let row: string[] = [];
+      let cell = '';
+      let inQuotes = false;
+      for (let i = 0; i < csv.length; i += 1) {
+        const ch = csv[i];
+        if (inQuotes) {
+          if (ch === '"' && csv[i + 1] === '"') {
+            cell += '"';
+            i += 1;
+          } else if (ch === '"') {
+            inQuotes = false;
+          } else {
+            cell += ch;
+          }
+        } else if (ch === '"') {
+          inQuotes = true;
+        } else if (ch === ',') {
+          row.push(cell);
+          cell = '';
+        } else if (ch === '\n') {
+          row.push(cell);
+          rows.push(row);
+          row = [];
+          cell = '';
+        } else {
+          cell += ch;
+        }
+      }
+      row.push(cell);
+      rows.push(row);
+      return rows;
+    };
+
+    // 3. End-to-end export verification with real synced records, formula names, Unicode, and nulls
+    const testApp = createApp({
+      rateLimits: {
+        adminAuth: { loginPerAccountMax: 50, loginPerIpMax: 100 },
+        employeeAuth: { loginPerAccountMax: 50, loginPerIpMax: 100 },
+        sync: { syncPerDeviceMax: 50 },
+        adminRecords: { exportPerAdminMax: 50 },
+      },
+    });
+    const adminLogin = await request(testApp)
+      .post('/api/admin/auth/login')
+      .send({ email: 'admin@agritrack.local', password: 'AdminStrong!2026' })
+      .expect(200);
+    const adminAuth = `Bearer ${adminLogin.body.token}`;
+
+    const empSpecs = [
+      { code: 'EMP-CSV-NEG', name: '=SUM(1,2)', dev: 'dev-csv-neg', sess: 'sess-csv-neg', recs: [
+        { id: 'csv-lat-pos', lat: 15.5, lon: 32.5, acc: 4.5, bat: 90, ts: '2026-12-02T10:00:00Z', ms: 1796205600000 },
+        { id: 'csv-lat-neg', lat: -15.5, lon: -32.5, acc: null, bat: null, ts: '2026-12-02T10:01:00Z', ms: 1796205660000 },
+        { id: 'csv-zero', lat: 0, lon: 0, acc: 0, bat: 0, ts: '2026-12-02T10:02:00Z', ms: 1796205720000 },
+        { id: 'csv-tiny-neg', lat: -0.000001, lon: -0.000001, acc: 1.25, bat: 55, ts: '2026-12-02T10:03:00Z', ms: 1796205780000 },
+      ]},
+      { code: 'EMP-CSV-PLUS', name: '+123', dev: 'dev-csv-plus', sess: 'sess-csv-plus', recs: [
+        { id: 'csv-plus', lat: -15.5, lon: 32.5, acc: 2, bat: 70, ts: '2026-12-02T10:04:00Z', ms: 1796205840000 },
+      ]},
+      { code: 'EMP-CSV-MINUS', name: '-123', dev: 'dev-csv-minus', sess: 'sess-csv-minus', recs: [
+        { id: 'csv-minus', lat: 15.5, lon: -32.5, acc: 2, bat: 70, ts: '2026-12-02T10:05:00Z', ms: 1796205900000 },
+      ]},
+      { code: 'EMP-CSV-AT', name: '@example', dev: 'dev-csv-at', sess: 'sess-csv-at', recs: [
+        { id: 'csv-at', lat: -0.000001, lon: 0, acc: 2, bat: 70, ts: '2026-12-02T10:06:00Z', ms: 1796205960000 },
+      ]},
+      { code: 'EMP-CSV-UNI', name: 'أحمد, "المزارع"', dev: 'dev-csv-uni', sess: 'sess-csv-uni', recs: [
+        { id: 'csv-uni', lat: -15.5, lon: -32.5, acc: 3, bat: 80, ts: '2026-12-02T10:07:00Z', ms: 1796206020000 },
+      ]},
+      { code: 'EMP-CSV-TAB', name: 'tab-placeholder', dbName: '\t=ALERT', dev: 'dev-csv-tab', sess: 'sess-csv-tab', recs: [
+        { id: 'csv-tab', lat: 0, lon: -0.000001, acc: 1, bat: 60, ts: '2026-12-02T10:08:00Z', ms: 1796206080000 },
+      ]},
+      { code: 'EMP-CSV-CR', name: 'cr-placeholder', dbName: '\r=ALERT', dev: 'dev-csv-cr', sess: 'sess-csv-cr', recs: [
+        { id: 'csv-cr', lat: -15.5, lon: -32.5, acc: 1, bat: 60, ts: '2026-12-02T10:09:00Z', ms: 1796206140000 },
+      ]},
+    ];
+
+    let sampleEmpToken = '';
+    for (const spec of empSpecs) {
+      await request(testApp)
+        .post('/api/admin/employees')
+        .set('Authorization', adminAuth)
+        .send({ employeeCode: spec.code, fullName: spec.name, password: 'FieldPass!2026' })
+        .expect(201);
+      if ('dbName' in spec && spec.dbName) {
+        await query(`UPDATE employees SET full_name = $1 WHERE employee_code = $2`, [
+          spec.dbName,
+          spec.code,
+        ]);
+      }
+      const loginRes = await request(testApp)
+        .post('/api/auth/session-token')
+        .send({ employeeId: spec.code, deviceId: spec.dev, password: 'FieldPass!2026' })
+        .expect(200);
+      const token = loginRes.body.token as string;
+      if (!sampleEmpToken) sampleEmpToken = token;
+
+      await request(testApp)
+        .post('/api/sessions/start')
+        .set('Authorization', `Bearer ${token}`)
+        .send({ sessionId: spec.sess, deviceId: spec.dev, startedAtIso: '2026-12-02T09:59:00Z' })
+        .expect(201);
+
+      await request(testApp)
+        .post('/api/sync/batch')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          batchId: `batch-${spec.code}`,
+          records: spec.recs.map((r) => ({
+            recordId: r.id,
+            sessionId: spec.sess,
+            employeeId: spec.code,
+            deviceId: spec.dev,
+            latitude: r.lat,
+            longitude: r.lon,
+            capturedAtIso: r.ts,
+            capturedAtEpochMs: r.ms,
+            dateStr: '2026-12-02',
+            hour: 10,
+            minute: Number(r.ts.slice(14, 16)),
+            second: 0,
+            accuracyMeters: r.acc,
+            provider: 'gps',
+            batteryPercent: r.bat,
+          })),
+        })
+        .expect(200);
+    }
+
+    // Auth remains enforced (unauthenticated and employee JWT rejected; viewer role unchanged)
+    await request(testApp).get('/api/admin/records/export?format=csv').expect(401);
+    await request(testApp)
+      .get('/api/admin/records/export?format=csv')
+      .set('Authorization', `Bearer ${sampleEmpToken}`)
+      .expect(401);
+    await request(testApp)
+      .get('/api/admin/records/export?format=csv&sessionId=sess-csv-neg')
+      .set('Authorization', `Bearer ${viewerBearer}`)
+      .expect(200);
+
+    // Filtered CSV export matches JSON export numeric coordinates without apostrophe/quoting
+    const csvRes = await request(testApp)
+      .get('/api/admin/records/export?format=csv&from=2026-12-02T09:59:00Z&to=2026-12-02T10:10:00Z')
+      .set('Authorization', adminAuth)
+      .expect(200);
+    assert.ok(csvRes.headers['content-type'].includes('text/csv'));
+    assert.equal(
+      csvRes.headers['content-disposition'],
+      'attachment; filename="agritrack-gps-records.csv"'
+    );
+
+    const parsedRows = parseCsv(csvRes.text);
+    const header = parsedRows[0];
+    assert.deepEqual(header, [
+      'id',
+      'sessionId',
+      'employeeId',
+      'employeeCode',
+      'employeeName',
+      'deviceId',
+      'latitude',
+      'longitude',
+      'accuracy',
+      'provider',
+      'batteryPercent',
+      'capturedAt',
+      'localDateStr',
+      'serverReceivedAt',
+    ]);
+    const byId = new Map<string, string[]>();
+    for (const r of parsedRows.slice(1)) {
+      byId.set(r[0], r);
+    }
+    assert.equal(byId.size, 10);
+
+    // Negative, positive, zero, and -0.000001 coordinates are raw numeric literals (no leading apostrophe)
+    const rawLines = csvRes.text.split('\n').slice(1);
+    const rawLineFor = (id: string) => rawLines.find((line) => line.startsWith(`${id},`))!;
+    assert.ok(rawLineFor('csv-lat-pos').includes(',15.5,32.5,'));
+    assert.ok(rawLineFor('csv-lat-neg').includes(',-15.5,-32.5,'));
+    assert.ok(rawLineFor('csv-zero').includes(',0,0,'));
+    assert.ok(rawLineFor('csv-tiny-neg').includes(',-0.000001,-0.000001,'));
+
+    // Verify numeric parsing & null preservation
+    assert.equal(byId.get('csv-lat-neg')![6], '-15.5');
+    assert.equal(byId.get('csv-lat-neg')![7], '-32.5');
+    assert.equal(Number(byId.get('csv-lat-neg')![6]), -15.5);
+    assert.equal(Number(byId.get('csv-lat-neg')![7]), -32.5);
+    assert.equal(byId.get('csv-lat-neg')![8], ''); // null accuracy
+    assert.equal(byId.get('csv-lat-neg')![10], ''); // null batteryPercent
+
+    // Untrusted text columns remain formula-injection protected & Unicode/quotes preserved
+    assert.equal(byId.get('csv-lat-pos')![4], "'=SUM(1,2)");
+    assert.equal(byId.get('csv-plus')![4], "'+123");
+    assert.equal(byId.get('csv-minus')![4], "'-123");
+    assert.equal(byId.get('csv-at')![4], "'@example");
+    assert.equal(byId.get('csv-uni')![4], 'أحمد, "المزارع"');
+    assert.equal(byId.get('csv-tab')![4], "'\t=ALERT");
+    assert.equal(byId.get('csv-cr')![4], "'\r=ALERT");
+
+    // Existing limit & sessionId filters continue working identically
+    const limitedRes = await request(testApp)
+      .get('/api/admin/records/export?format=csv&sessionId=sess-csv-neg&limit=2')
+      .set('Authorization', adminAuth)
+      .expect(200);
+    assert.equal(parseCsv(limitedRes.text).length, 3); // 1 header + 2 rows
+
+    // Cross-check numeric parity with JSON export (no double escaping)
+    const jsonRes = await request(testApp)
+      .get('/api/admin/records/export?format=json&sessionId=sess-csv-neg')
+      .set('Authorization', adminAuth)
+      .expect(200);
+    const jsonById = new Map<string, { latitude: number; longitude: number }>(
+      jsonRes.body.data.map((r: { id: string; latitude: number; longitude: number }) => [r.id, r])
+    );
+    for (const id of ['csv-lat-pos', 'csv-lat-neg', 'csv-zero', 'csv-tiny-neg']) {
+      assert.equal(Number(byId.get(id)![6]), jsonById.get(id)!.latitude);
+      assert.equal(Number(byId.get(id)![7]), jsonById.get(id)!.longitude);
+    }
   });
 });

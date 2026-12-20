@@ -124,7 +124,7 @@ function serializeGpsRecord(row: GpsRecordJoinRow) {
   };
 }
 
-function escapeCsvCell(value: string | number | null | undefined): string {
+export function escapeCsvCell(value: string | number | null | undefined): string {
   if (value === null || value === undefined) return '';
   let str = String(value);
   // Neutralize spreadsheet formula injection characters
@@ -135,6 +135,28 @@ function escapeCsvCell(value: string | number | null | undefined): string {
     return `"${str.replace(/"/g, '""')}"`;
   }
   return str;
+}
+
+/**
+ * Formats a validated numeric GPS coordinate column for CSV export without
+ * applying text formula-injection prefixing to legitimate negative numbers.
+ * Non-numeric values are routed through escapeCsvCell so untrusted text is
+ * never treated as a numeric coordinate.
+ */
+export function escapeCsvCoordinateCell(
+  value: number | null | undefined,
+  min: number,
+  max: number
+): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value !== 'number') {
+    return escapeCsvCell(String(value));
+  }
+  if (!Number.isFinite(value) || value < min || value > max) {
+    return '';
+  }
+  const normalized = Object.is(value, -0) ? 0 : value;
+  return String(normalized);
 }
 
 export interface AdminRecordsRateLimitOptions {
@@ -308,23 +330,21 @@ export function createAdminRecordsRouter(rateLimitOptions: AdminRecordsRateLimit
     for (const r of serialized) {
       lines.push(
         [
-          r.id,
-          r.sessionId,
-          r.employeeId,
-          r.employeeCode,
-          r.employeeName,
-          r.deviceId,
-          r.latitude,
-          r.longitude,
-          r.accuracy,
-          r.provider,
-          r.batteryPercent,
-          r.capturedAt,
-          r.localDateStr,
-          r.serverReceivedAt,
-        ]
-          .map(escapeCsvCell)
-          .join(',')
+          escapeCsvCell(r.id),
+          escapeCsvCell(r.sessionId),
+          escapeCsvCell(r.employeeId),
+          escapeCsvCell(r.employeeCode),
+          escapeCsvCell(r.employeeName),
+          escapeCsvCell(r.deviceId),
+          escapeCsvCoordinateCell(r.latitude, -90, 90),
+          escapeCsvCoordinateCell(r.longitude, -180, 180),
+          escapeCsvCell(r.accuracy),
+          escapeCsvCell(r.provider),
+          escapeCsvCell(r.batteryPercent),
+          escapeCsvCell(r.capturedAt),
+          escapeCsvCell(r.localDateStr),
+          escapeCsvCell(r.serverReceivedAt),
+        ].join(',')
       );
     }
 
