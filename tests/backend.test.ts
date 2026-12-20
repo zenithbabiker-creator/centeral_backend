@@ -3321,202 +3321,161 @@ describe('AgriTrack Central Backend Integration Suite', () => {
     const originalConsoleError = console.error;
     console.error = () => {};
 
+    const createInsertFailurePool = (
+      buildError: () => Error,
+      counters: { rollbackCount: number; releaseCount: number }
+    ): DbPoolLike => ({
+      query: pool.query.bind(pool),
+      end: pool.end.bind(pool),
+      connect: async () => {
+        const client = await originalConnect();
+        const origQ = client.query.bind(client);
+        const origR = client.release.bind(client);
+        const wrapped = Object.create(client) as DbPoolClientLike;
+        wrapped.query = (async (text: string, params?: unknown[]) => {
+          const upper = typeof text === 'string' ? text.trim().toUpperCase() : '';
+          if (upper === 'ROLLBACK') {
+            counters.rollbackCount += 1;
+          }
+          if (upper.startsWith('INSERT INTO EMPLOYEES')) {
+            throw buildError();
+          }
+          return origQ(text, params);
+        }) as DbPoolClientLike['query'];
+        wrapped.release = ((err?: Error | boolean) => {
+          counters.releaseCount += 1;
+          origR(err);
+        }) as DbPoolClientLike['release'];
+        return wrapped;
+      },
+    });
+
     try {
       // 2. Simulated 23505 on INSERT INTO employees after pre-check passes -> 409 + ROLLBACK + release
-      let rollbackCount = 0;
-      let releaseCount = 0;
-      pool.connect = (async () => {
-        const client = await originalConnect();
-        const origQ = client.query.bind(client);
-        const origR = client.release.bind(client);
-        const wrapped = Object.create(client) as DbPoolClientLike;
-        wrapped.query = (async (text: string, params?: unknown[]) => {
-          const upper = typeof text === 'string' ? text.trim().toUpperCase() : '';
-          if (upper === 'ROLLBACK') {
-            rollbackCount += 1;
-          }
-          if (upper.startsWith('INSERT INTO EMPLOYEES')) {
-            const pgErr = new Error('duplicate key value violates unique constraint "employees_employee_code_key"') as Error & {
-              code?: string;
-              constraint?: string;
-            };
-            pgErr.code = '23505';
-            pgErr.constraint = 'employees_employee_code_key';
-            throw pgErr;
-          }
-          return origQ(text, params);
-        }) as DbPoolClientLike['query'];
-        wrapped.release = ((err?: Error | boolean) => {
-          releaseCount += 1;
-          origR(err);
-        }) as DbPoolClientLike['release'];
-        return wrapped;
-      }) as typeof pool.connect;
-
-      const raceRes = await request(testApp)
-        .post('/api/admin/employees')
-        .set('Authorization', authHeader)
-        .send({ employeeCode: 'EMP-RACE-NEW', fullName: 'Race Employee', password: 'ValidPass!2026' })
-        .expect(409);
-      assert.equal(raceRes.body.code, 'EMPLOYEE_CODE_EXISTS');
-      assert.equal(rollbackCount, 1);
-      assert.equal(releaseCount, 1);
+      const raceCounters = { rollbackCount: 0, releaseCount: 0 };
+      setPoolForTesting(
+        createInsertFailurePool(() => {
+          const pgErr = new Error('duplicate key value violates unique constraint "employees_employee_code_key"') as Error & {
+            code?: string;
+            constraint?: string;
+          };
+          pgErr.code = '23505';
+          pgErr.constraint = 'employees_employee_code_key';
+          return pgErr;
+        }, raceCounters)
+      );
+      try {
+        const raceRes = await request(testApp)
+          .post('/api/admin/employees')
+          .set('Authorization', authHeader)
+          .send({ employeeCode: 'EMP-RACE-NEW', fullName: 'Race Employee', password: 'ValidPass!2026' })
+          .expect(409);
+        assert.equal(raceRes.body.code, 'EMPLOYEE_CODE_EXISTS');
+      } finally {
+        setPoolForTesting(pool);
+      }
+      assert.equal(raceCounters.rollbackCount, 1);
+      assert.equal(raceCounters.releaseCount, 1);
 
       // 2b. Simulated 23505 without constraint, with detail identifying (employee_code) -> 409 + ROLLBACK + release
-      rollbackCount = 0;
-      releaseCount = 0;
-      pool.connect = (async () => {
-        const client = await originalConnect();
-        const origQ = client.query.bind(client);
-        const origR = client.release.bind(client);
-        const wrapped = Object.create(client) as DbPoolClientLike;
-        wrapped.query = (async (text: string, params?: unknown[]) => {
-          const upper = typeof text === 'string' ? text.trim().toUpperCase() : '';
-          if (upper === 'ROLLBACK') {
-            rollbackCount += 1;
-          }
-          if (upper.startsWith('INSERT INTO EMPLOYEES')) {
-            const pgErr = new Error('duplicate key value violates unique constraint') as Error & {
-              code?: string;
-              detail?: string;
-            };
-            pgErr.code = '23505';
-            pgErr.detail = 'Key (employee_code)=(EMP-RACE-DETAIL) already exists.';
-            throw pgErr;
-          }
-          return origQ(text, params);
-        }) as DbPoolClientLike['query'];
-        wrapped.release = ((err?: Error | boolean) => {
-          releaseCount += 1;
-          origR(err);
-        }) as DbPoolClientLike['release'];
-        return wrapped;
-      }) as typeof pool.connect;
-
-      const detailRes = await request(testApp)
-        .post('/api/admin/employees')
-        .set('Authorization', authHeader)
-        .send({ employeeCode: 'EMP-RACE-DETAIL', fullName: 'Detail Employee', password: 'ValidPass!2026' })
-        .expect(409);
-      assert.equal(detailRes.body.code, 'EMPLOYEE_CODE_EXISTS');
-      assert.equal(rollbackCount, 1);
-      assert.equal(releaseCount, 1);
+      const detailCounters = { rollbackCount: 0, releaseCount: 0 };
+      setPoolForTesting(
+        createInsertFailurePool(() => {
+          const pgErr = new Error('duplicate key value violates unique constraint') as Error & {
+            code?: string;
+            detail?: string;
+          };
+          pgErr.code = '23505';
+          pgErr.detail = 'Key (employee_code)=(EMP-RACE-DETAIL) already exists.';
+          return pgErr;
+        }, detailCounters)
+      );
+      try {
+        const detailRes = await request(testApp)
+          .post('/api/admin/employees')
+          .set('Authorization', authHeader)
+          .send({ employeeCode: 'EMP-RACE-DETAIL', fullName: 'Detail Employee', password: 'ValidPass!2026' })
+          .expect(409);
+        assert.equal(detailRes.body.code, 'EMPLOYEE_CODE_EXISTS');
+      } finally {
+        setPoolForTesting(pool);
+      }
+      assert.equal(detailCounters.rollbackCount, 1);
+      assert.equal(detailCounters.releaseCount, 1);
 
       // 3. Simulated 23505 on an unrelated constraint (e.g. employees_pkey) must NOT be misclassified
-      rollbackCount = 0;
-      releaseCount = 0;
-      pool.connect = (async () => {
-        const client = await originalConnect();
-        const origQ = client.query.bind(client);
-        const origR = client.release.bind(client);
-        const wrapped = Object.create(client) as DbPoolClientLike;
-        wrapped.query = (async (text: string, params?: unknown[]) => {
-          const upper = typeof text === 'string' ? text.trim().toUpperCase() : '';
-          if (upper === 'ROLLBACK') {
-            rollbackCount += 1;
-          }
-          if (upper.startsWith('INSERT INTO EMPLOYEES')) {
-            const pgErr = new Error('duplicate key value violates unique constraint "employees_pkey"') as Error & {
-              code?: string;
-              constraint?: string;
-            };
-            pgErr.code = '23505';
-            pgErr.constraint = 'employees_pkey';
-            throw pgErr;
-          }
-          return origQ(text, params);
-        }) as DbPoolClientLike['query'];
-        wrapped.release = ((err?: Error | boolean) => {
-          releaseCount += 1;
-          origR(err);
-        }) as DbPoolClientLike['release'];
-        return wrapped;
-      }) as typeof pool.connect;
-
-      const pkeyRes = await request(testApp)
-        .post('/api/admin/employees')
-        .set('Authorization', authHeader)
-        .send({ employeeCode: 'EMP-RACE-PKEY', fullName: 'PKey Employee', password: 'ValidPass!2026' })
-        .expect(500);
-      assert.equal(pkeyRes.body.code, 'INTERNAL_ERROR');
-      assert.equal(rollbackCount, 1);
-      assert.equal(releaseCount, 1);
+      const pkeyCounters = { rollbackCount: 0, releaseCount: 0 };
+      setPoolForTesting(
+        createInsertFailurePool(() => {
+          const pgErr = new Error('duplicate key value violates unique constraint "employees_pkey"') as Error & {
+            code?: string;
+            constraint?: string;
+          };
+          pgErr.code = '23505';
+          pgErr.constraint = 'employees_pkey';
+          return pgErr;
+        }, pkeyCounters)
+      );
+      try {
+        const pkeyRes = await request(testApp)
+          .post('/api/admin/employees')
+          .set('Authorization', authHeader)
+          .send({ employeeCode: 'EMP-RACE-PKEY', fullName: 'PKey Employee', password: 'ValidPass!2026' })
+          .expect(500);
+        assert.equal(pkeyRes.body.code, 'INTERNAL_ERROR');
+      } finally {
+        setPoolForTesting(pool);
+      }
+      assert.equal(pkeyCounters.rollbackCount, 1);
+      assert.equal(pkeyCounters.releaseCount, 1);
 
       // 3b. Simulated 23505 with neither constraint nor detail must NOT be assumed to be employee_code
-      rollbackCount = 0;
-      releaseCount = 0;
-      pool.connect = (async () => {
-        const client = await originalConnect();
-        const origQ = client.query.bind(client);
-        const origR = client.release.bind(client);
-        const wrapped = Object.create(client) as DbPoolClientLike;
-        wrapped.query = (async (text: string, params?: unknown[]) => {
-          const upper = typeof text === 'string' ? text.trim().toUpperCase() : '';
-          if (upper === 'ROLLBACK') {
-            rollbackCount += 1;
-          }
-          if (upper.startsWith('INSERT INTO EMPLOYEES')) {
-            const pgErr = new Error('duplicate key value violates unique constraint') as Error & {
-              code?: string;
-            };
-            pgErr.code = '23505';
-            throw pgErr;
-          }
-          return origQ(text, params);
-        }) as DbPoolClientLike['query'];
-        wrapped.release = ((err?: Error | boolean) => {
-          releaseCount += 1;
-          origR(err);
-        }) as DbPoolClientLike['release'];
-        return wrapped;
-      }) as typeof pool.connect;
-
-      const bare23505Res = await request(testApp)
-        .post('/api/admin/employees')
-        .set('Authorization', authHeader)
-        .send({ employeeCode: 'EMP-RACE-BARE', fullName: 'Bare 23505 Employee', password: 'ValidPass!2026' })
-        .expect(500);
-      assert.equal(bare23505Res.body.code, 'INTERNAL_ERROR');
-      assert.equal(rollbackCount, 1);
-      assert.equal(releaseCount, 1);
+      const bareCounters = { rollbackCount: 0, releaseCount: 0 };
+      setPoolForTesting(
+        createInsertFailurePool(() => {
+          const pgErr = new Error('duplicate key value violates unique constraint') as Error & {
+            code?: string;
+          };
+          pgErr.code = '23505';
+          return pgErr;
+        }, bareCounters)
+      );
+      try {
+        const bare23505Res = await request(testApp)
+          .post('/api/admin/employees')
+          .set('Authorization', authHeader)
+          .send({ employeeCode: 'EMP-RACE-BARE', fullName: 'Bare 23505 Employee', password: 'ValidPass!2026' })
+          .expect(500);
+        assert.equal(bare23505Res.body.code, 'INTERNAL_ERROR');
+      } finally {
+        setPoolForTesting(pool);
+      }
+      assert.equal(bareCounters.rollbackCount, 1);
+      assert.equal(bareCounters.releaseCount, 1);
 
       // 4. Unrelated DB error (08006 connection error) must NOT be misclassified as duplicate
-      rollbackCount = 0;
-      releaseCount = 0;
-      pool.connect = (async () => {
-        const client = await originalConnect();
-        const origQ = client.query.bind(client);
-        const origR = client.release.bind(client);
-        const wrapped = Object.create(client) as DbPoolClientLike;
-        wrapped.query = (async (text: string, params?: unknown[]) => {
-          const upper = typeof text === 'string' ? text.trim().toUpperCase() : '';
-          if (upper === 'ROLLBACK') {
-            rollbackCount += 1;
-          }
-          if (upper.startsWith('INSERT INTO EMPLOYEES')) {
-            const dbErr = new Error('connection failure') as Error & { code?: string };
-            dbErr.code = '08006';
-            throw dbErr;
-          }
-          return origQ(text, params);
-        }) as DbPoolClientLike['query'];
-        wrapped.release = ((err?: Error | boolean) => {
-          releaseCount += 1;
-          origR(err);
-        }) as DbPoolClientLike['release'];
-        return wrapped;
-      }) as typeof pool.connect;
-
-      const connErrRes = await request(testApp)
-        .post('/api/admin/employees')
-        .set('Authorization', authHeader)
-        .send({ employeeCode: 'EMP-RACE-ERR', fullName: 'Err Employee', password: 'ValidPass!2026' })
-        .expect(500);
-      assert.equal(connErrRes.body.code, 'INTERNAL_ERROR');
-      assert.equal(rollbackCount, 1);
-      assert.equal(releaseCount, 1);
+      const connErrCounters = { rollbackCount: 0, releaseCount: 0 };
+      setPoolForTesting(
+        createInsertFailurePool(() => {
+          const dbErr = new Error('connection failure') as Error & { code?: string };
+          dbErr.code = '08006';
+          return dbErr;
+        }, connErrCounters)
+      );
+      try {
+        const connErrRes = await request(testApp)
+          .post('/api/admin/employees')
+          .set('Authorization', authHeader)
+          .send({ employeeCode: 'EMP-RACE-ERR', fullName: 'Err Employee', password: 'ValidPass!2026' })
+          .expect(500);
+        assert.equal(connErrRes.body.code, 'INTERNAL_ERROR');
+      } finally {
+        setPoolForTesting(pool);
+      }
+      assert.equal(connErrCounters.rollbackCount, 1);
+      assert.equal(connErrCounters.releaseCount, 1);
     } finally {
-      pool.connect = originalConnect;
+      setPoolForTesting(pool);
       console.error = originalConsoleError;
     }
   });
@@ -3602,31 +3561,52 @@ describe('AgriTrack Central Backend Integration Suite', () => {
     console.error = () => {};
     try {
       const contestedDevId = 'dev-race-contested-003';
-      pool.connect = (async () => {
-        const client = await originalConnect();
-        const origQ = client.query.bind(client);
-        const wrapped = Object.create(client) as DbPoolClientLike;
-        wrapped.query = (async (text: string, params?: unknown[]) => {
-          const upper = typeof text === 'string' ? text.trim().toUpperCase() : '';
-          if (upper.startsWith('INSERT INTO DEVICES') && params?.[0] === contestedDevId) {
-            await query(
-              `INSERT INTO devices (device_id, assigned_employee_id, platform, status, last_seen_at)
-               VALUES ($1, $2, 'android', 'active', NOW())
-               ON CONFLICT (device_id) DO NOTHING`,
-              [contestedDevId, empAId]
-            );
-            return { rows: [], rowCount: 0, command: 'INSERT', oid: 0, fields: [] };
-          }
-          return origQ(text, params);
-        }) as DbPoolClientLike['query'];
-        return wrapped;
-      }) as typeof pool.connect;
+      let contestedRollbackCount = 0;
+      let contestedReleaseCount = 0;
+      const contestedRacePool: DbPoolLike = {
+        query: pool.query.bind(pool),
+        end: pool.end.bind(pool),
+        connect: async () => {
+          const client = await originalConnect();
+          const origQ = client.query.bind(client);
+          const origR = client.release.bind(client);
+          const wrapped = Object.create(client) as DbPoolClientLike;
+          wrapped.query = (async (text: string, params?: unknown[]) => {
+            const upper = typeof text === 'string' ? text.trim().toUpperCase() : '';
+            if (upper === 'ROLLBACK') {
+              contestedRollbackCount += 1;
+            }
+            if (upper.startsWith('INSERT INTO DEVICES') && params?.[0] === contestedDevId) {
+              await pool.query(
+                `INSERT INTO devices (device_id, assigned_employee_id, platform, status, last_seen_at)
+                 VALUES ($1, $2, 'android', 'active', NOW())
+                 ON CONFLICT (device_id) DO NOTHING`,
+                [contestedDevId, empAId]
+              );
+              return { rows: [], rowCount: 0, command: 'INSERT', oid: 0, fields: [] };
+            }
+            return origQ(text, params);
+          }) as DbPoolClientLike['query'];
+          wrapped.release = ((err?: Error | boolean) => {
+            contestedReleaseCount += 1;
+            origR(err);
+          }) as DbPoolClientLike['release'];
+          return wrapped;
+        },
+      };
 
-      const lostRaceRes = await request(testApp)
-        .post('/api/auth/session-token')
-        .send({ employeeId: 'EMP-DEV-RACE-B', deviceId: contestedDevId, password: 'FieldPass!2026' })
-        .expect(403);
-      assert.equal(lostRaceRes.body.code, 'DEVICE_MISMATCH');
+      setPoolForTesting(contestedRacePool);
+      try {
+        const lostRaceRes = await request(testApp)
+          .post('/api/auth/session-token')
+          .send({ employeeId: 'EMP-DEV-RACE-B', deviceId: contestedDevId, password: 'FieldPass!2026' })
+          .expect(403);
+        assert.equal(lostRaceRes.body.code, 'DEVICE_MISMATCH');
+      } finally {
+        setPoolForTesting(pool);
+      }
+      assert.equal(contestedRollbackCount, 1);
+      assert.equal(contestedReleaseCount, 1);
 
       const sessionsContested = await query<{ cnt: number }>(
         `SELECT COUNT(*)::int AS cnt FROM employee_auth_sessions WHERE employee_id = $1 AND device_id = $2`,
@@ -3637,39 +3617,48 @@ describe('AgriTrack Central Backend Integration Suite', () => {
       // 4. Unrelated DB error during device insert must rollback and return 500 INTERNAL_ERROR
       let rollbackCount = 0;
       let releaseCount = 0;
-      pool.connect = (async () => {
-        const client = await originalConnect();
-        const origQ = client.query.bind(client);
-        const origR = client.release.bind(client);
-        const wrapped = Object.create(client) as DbPoolClientLike;
-        wrapped.query = (async (text: string, params?: unknown[]) => {
-          const upper = typeof text === 'string' ? text.trim().toUpperCase() : '';
-          if (upper === 'ROLLBACK') {
-            rollbackCount += 1;
-          }
-          if (upper.startsWith('INSERT INTO DEVICES')) {
-            const dbErr = new Error('unexpected connection reset') as Error & { code?: string };
-            dbErr.code = '08006';
-            throw dbErr;
-          }
-          return origQ(text, params);
-        }) as DbPoolClientLike['query'];
-        wrapped.release = ((err?: Error | boolean) => {
-          releaseCount += 1;
-          origR(err);
-        }) as DbPoolClientLike['release'];
-        return wrapped;
-      }) as typeof pool.connect;
+      const deviceErrorPool: DbPoolLike = {
+        query: pool.query.bind(pool),
+        end: pool.end.bind(pool),
+        connect: async () => {
+          const client = await originalConnect();
+          const origQ = client.query.bind(client);
+          const origR = client.release.bind(client);
+          const wrapped = Object.create(client) as DbPoolClientLike;
+          wrapped.query = (async (text: string, params?: unknown[]) => {
+            const upper = typeof text === 'string' ? text.trim().toUpperCase() : '';
+            if (upper === 'ROLLBACK') {
+              rollbackCount += 1;
+            }
+            if (upper.startsWith('INSERT INTO DEVICES')) {
+              const dbErr = new Error('unexpected connection reset') as Error & { code?: string };
+              dbErr.code = '08006';
+              throw dbErr;
+            }
+            return origQ(text, params);
+          }) as DbPoolClientLike['query'];
+          wrapped.release = ((err?: Error | boolean) => {
+            releaseCount += 1;
+            origR(err);
+          }) as DbPoolClientLike['release'];
+          return wrapped;
+        },
+      };
 
-      const errRes = await request(testApp)
-        .post('/api/auth/session-token')
-        .send({ employeeId: 'EMP-DEV-RACE-A', deviceId: 'dev-race-err-004', password: 'FieldPass!2026' })
-        .expect(500);
-      assert.equal(errRes.body.code, 'INTERNAL_ERROR');
+      setPoolForTesting(deviceErrorPool);
+      try {
+        const errRes = await request(testApp)
+          .post('/api/auth/session-token')
+          .send({ employeeId: 'EMP-DEV-RACE-A', deviceId: 'dev-race-err-004', password: 'FieldPass!2026' })
+          .expect(500);
+        assert.equal(errRes.body.code, 'INTERNAL_ERROR');
+      } finally {
+        setPoolForTesting(pool);
+      }
       assert.equal(rollbackCount, 1);
       assert.equal(releaseCount, 1);
     } finally {
-      pool.connect = originalConnect;
+      setPoolForTesting(pool);
       console.error = originalConsoleError;
     }
   });
